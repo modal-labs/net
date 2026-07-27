@@ -147,6 +147,27 @@ type Transport struct {
 	// waiting for their turn.
 	StrictMaxConcurrentStreams bool
 
+	// MaxConnInFlightBytes optionally bounds, per connection, the number
+	// of request-body bytes written but not yet acknowledged by the peer
+	// via connection-level WINDOW_UPDATE. Zero means no bound beyond the
+	// peer's advertised connection flow-control window.
+	//
+	// Servers that advertise very large connection windows let bulk
+	// request bodies fill the kernel socket buffer and the network path.
+	// TCP delivers a connection's bytes in order, so when the path is
+	// congested a new request's HEADERS queue behind all previously
+	// buffered DATA and can take tens of seconds to reach the server,
+	// starving new-request admission while the connection otherwise looks
+	// healthy. Because connection WINDOW_UPDATE is sent only after the
+	// peer has actually received (and consumed) the bytes, bounding
+	// unacknowledged bytes bounds the socket+path queue ahead of any
+	// HEADERS to roughly MaxConnInFlightBytes/path-throughput seconds,
+	// and body writers wait in flow control instead, where they do not
+	// hold the connection write path. Set it comfortably above the
+	// connection's bandwidth-delay product to avoid limiting healthy
+	// throughput.
+	MaxConnInFlightBytes int64
+
 	// IdleConnTimeout is the maximum amount of time an idle
 	// (keep-alive) connection will remain idle before closing
 	// itself.
@@ -375,6 +396,13 @@ type ClientConn struct {
 	// a PING response. This limits the number of requests we'll try to send to a
 	// completely unresponsive connection.
 	pendingResets int
+
+	// connInFlightCap, when positive, bounds connInFlight: request-body
+	// bytes taken from connection-level flow control but not yet
+	// acknowledged by the peer via a connection WINDOW_UPDATE. See
+	// Transport.MaxConnInFlightBytes.
+	connInFlightCap int64
+	connInFlight    int64
 
 	// readBeforeStreamID is the smallest stream ID that has not been followed by
 	// a frame read from the peer. We use this to determine when a request may
@@ -821,6 +849,9 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook 
 	}
 
 	cc.cond = sync.NewCond(&cc.mu)
+	if t != nil {
+		cc.connInFlightCap = t.MaxConnInFlightBytes
+	}
 	cc.flow.add(int32(initialWindowSize))
 
 	// TODO: adjust this writer size to account for frame size +
@@ -2013,7 +2044,7 @@ func (cs *clientStream) awaitFlowControl(maxBytes int) (taken int32, err error) 
 			return 0, errRequestCanceled
 		default:
 		}
-		if a := cs.flow.available(); a > 0 {
+		if a := cs.flow.available(); a > 0 && !cc.connInFlightFullLocked() {
 			take := a
 			if int(take) > maxBytes {
 
@@ -2023,9 +2054,31 @@ func (cs *clientStream) awaitFlowControl(maxBytes int) (taken int32, err error) 
 				take = int32(cc.maxFrameSize)
 			}
 			cs.flow.take(take)
+			cc.connInFlight += int64(take)
 			return take, nil
 		}
 		cc.cond.Wait()
+	}
+}
+
+// connInFlightFullLocked reports whether body writers must wait for
+// connection-level WINDOW_UPDATEs before taking more flow-control tokens,
+// per Transport.MaxConnInFlightBytes. Requires cc.mu.
+func (cc *ClientConn) connInFlightFullLocked() bool {
+	return cc.connInFlightCap > 0 && cc.connInFlight >= cc.connInFlightCap
+}
+
+// connRefundLocked credits back in-flight request-body bytes on receipt of a
+// connection-level WINDOW_UPDATE, clamping at zero so that credit granted
+// ahead of consumption (e.g. a large window granted at connection setup)
+// does not count as delivery feedback. Requires cc.mu.
+func (cc *ClientConn) connRefundLocked(n int64) {
+	if cc.connInFlightCap <= 0 {
+		return
+	}
+	cc.connInFlight -= n
+	if cc.connInFlight < 0 {
+		cc.connInFlight = 0
 	}
 }
 
@@ -2947,6 +3000,9 @@ func (rl *clientConnReadLoop) processWindowUpdate(f *WindowUpdateFrame) error {
 	fl := &cc.flow
 	if cs != nil {
 		fl = &cs.flow
+	}
+	if cs == nil {
+		cc.connRefundLocked(int64(f.Increment))
 	}
 	if !fl.add(int32(f.Increment)) {
 		// For stream, the sender sends RST_STREAM with an error code of FLOW_CONTROL_ERROR
