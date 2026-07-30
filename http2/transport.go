@@ -147,28 +147,6 @@ type Transport struct {
 	// waiting for their turn.
 	StrictMaxConcurrentStreams bool
 
-	// MaxConnInFlightBytes optionally bounds, per connection, request-body
-	// bytes written but not yet confirmed to have reached the peer's HTTP/2
-	// framing layer. Zero means no bound beyond the peer's advertised
-	// connection flow-control window.
-	//
-	// Servers that advertise very large connection windows let bulk
-	// request bodies fill the kernel socket buffer and the network path.
-	// TCP delivers a connection's bytes in order, so when the path is
-	// congested a new request's HEADERS queue behind all previously
-	// buffered DATA and can take tens of seconds to reach the server,
-	// starving new-request admission while the connection otherwise looks
-	// healthy. After half the limit is written, the transport records a
-	// logical barrier. The next outbound PING confirms that barrier. If
-	// writers reach the full limit first, the transport sends a PING and
-	// pauses DATA, while continuing to permit HEADERS and control frames,
-	// until its acknowledgement arrives. This bounds the socket+path queue
-	// ahead of HEADERS without relying on WINDOW_UPDATE cadence or adding
-	// a round trip while the connection stays below the limit. Set it
-	// comfortably above twice the connection's bandwidth-delay product to
-	// avoid limiting healthy throughput.
-	MaxConnInFlightBytes int64
-
 	// IdleConnTimeout is the maximum amount of time an idle
 	// (keep-alive) connection will remain idle before closing
 	// itself.
@@ -398,17 +376,10 @@ type ClientConn struct {
 	// completely unresponsive connection.
 	pendingResets int
 
-	// connInFlightCap, when positive, bounds request-body bytes written or
-	// reserved for writing but not yet confirmed by a PING acknowledgement.
-	// See Transport.MaxConnInFlightBytes.
-	connInFlightCap            int64
-	connInFlight               int64
-	connInFlightReserved       int64
-	connInFlightBarrierPending bool
-	connInFlightBarrierSending bool
-	connInFlightBarrierPing    [8]byte
-	connInFlightBarrierBytes   int64
-	connInFlightBarrierTimer   *time.Timer
+	// connInFlightBytes estimates request-body bytes written but not yet
+	// replenished by a connection-level WINDOW_UPDATE. It is observability
+	// only and never affects transport behavior.
+	connInFlightBytes atomic.Int64
 
 	// readBeforeStreamID is the smallest stream ID that has not been followed by
 	// a frame read from the peer. We use this to determine when a request may
@@ -697,6 +668,19 @@ func (t *Transport) CloseIdleConnections() {
 	}
 }
 
+// ForEachConn calls f for each connection in t's connection pool, stopping
+// early if f returns false. It is intended for monitoring, and pairs with
+// ClientConn.State.
+//
+// Single-use connections, created for requests that ask for connection close,
+// are never pooled and so are not visited. A ConnPool implementation that does
+// not support enumeration is skipped entirely.
+func (t *Transport) ForEachConn(f func(*ClientConn) bool) {
+	if cp, ok := t.connPool().(clientConnPoolLister); ok {
+		cp.forEachConn(f)
+	}
+}
+
 var (
 	errClientConnClosed         = errors.New("http2: client conn is closed")
 	errClientConnUnusable       = errors.New("http2: client conn not usable")
@@ -855,9 +839,6 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook 
 	}
 
 	cc.cond = sync.NewCond(&cc.mu)
-	if t != nil {
-		cc.connInFlightCap = t.MaxConnInFlightBytes
-	}
 	cc.flow.add(int32(initialWindowSize))
 
 	// TODO: adjust this writer size to account for frame size +
@@ -1031,6 +1012,15 @@ type ClientConnState struct {
 	// LastIdle, if non-zero, is when the connection last
 	// transitioned to idle state.
 	LastIdle time.Time
+
+	// InFlightBytes estimates how many request-body bytes have been written
+	// to the connection but not yet replenished by a connection-level
+	// WINDOW_UPDATE.
+	//
+	// WINDOW_UPDATE is flow-control credit, not an acknowledgement, and peers
+	// may batch updates. This value is therefore useful as a lightweight
+	// pressure signal, not as an exact count of bytes on the network.
+	InFlightBytes int64
 }
 
 // State returns a snapshot of cc's state.
@@ -1052,6 +1042,7 @@ func (cc *ClientConn) State() ClientConnState {
 		StreamsPending:       cc.pendingRequests,
 		LastIdle:             cc.lastIdle,
 		MaxConcurrentStreams: maxConcurrent,
+		InFlightBytes:        cc.connInFlightBytes.Load(),
 	}
 }
 
@@ -1969,7 +1960,7 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 			sentEnd = sawEOF && len(remain) == 0 && !hasTrailers
 			err = cc.fr.WriteData(cs.ID, sentEnd, data)
 			if err == nil {
-				cc.noteBodyWriteLocked(int64(len(data)))
+				cc.connInFlightBytes.Add(int64(len(data)))
 				// TODO(bradfitz): this flush is for latency, not bandwidth.
 				// Most requests won't need this. Make this opt-in or
 				// opt-out?  Use some heuristic on the body type? Nagel-like
@@ -1977,8 +1968,6 @@ func (cs *clientStream) writeRequestBody(req *http.Request) (err error) {
 				// unless flow control tokens are low? For now, always.
 				// If we change this, see comment below.
 				err = cc.bw.Flush()
-			} else {
-				cc.releaseBodyWriteReservation(int64(len(data)))
 			}
 			cc.wmu.Unlock()
 		}
@@ -2053,7 +2042,7 @@ func (cs *clientStream) awaitFlowControl(maxBytes int) (taken int32, err error) 
 			return 0, errRequestCanceled
 		default:
 		}
-		if a := cs.flow.available(); a > 0 && !cc.connInFlightFullLocked() {
+		if a := cs.flow.available(); a > 0 {
 			take := a
 			if int(take) > maxBytes {
 
@@ -2062,124 +2051,27 @@ func (cs *clientStream) awaitFlowControl(maxBytes int) (taken int32, err error) 
 			if take > int32(cc.maxFrameSize) {
 				take = int32(cc.maxFrameSize)
 			}
-			if cc.connInFlightCap > 0 {
-				remaining := cc.connInFlightCap - cc.connInFlight - cc.connInFlightReserved
-				if int64(take) > remaining {
-					take = int32(remaining)
-				}
-			}
 			cs.flow.take(take)
-			cc.connInFlightReserved += int64(take)
 			return take, nil
-		}
-		if cc.connInFlightFullLocked() &&
-			cc.connInFlightBarrierPending &&
-			cc.connInFlightBarrierBytes == 0 &&
-			!cc.connInFlightBarrierSending {
-			cc.connInFlightBarrierSending = true
-			cc.mu.Unlock()
-			err := cc.writeConnInFlightBarrier()
-			cc.mu.Lock()
-			cc.connInFlightBarrierSending = false
-			cc.cond.Broadcast()
-			if err != nil {
-				return 0, err
-			}
-			continue
 		}
 		cc.cond.Wait()
 	}
 }
 
-// connInFlightFullLocked reports whether body writers must wait for
-// a PING acknowledgement before taking more flow-control tokens, per
-// Transport.MaxConnInFlightBytes. Requires cc.mu.
-func (cc *ClientConn) connInFlightFullLocked() bool {
-	return cc.connInFlightCap > 0 &&
-		cc.connInFlight+cc.connInFlightReserved >= cc.connInFlightCap
-}
-
-// noteBodyWriteLocked moves n bytes from reserved to written accounting.
-// It records a logical barrier at half the configured limit, but does not
-// transmit a PING until another operation sends one or a writer must wait.
-// Requires cc.wmu.
-func (cc *ClientConn) noteBodyWriteLocked(n int64) {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	if cc.connInFlightCap <= 0 {
-		return
-	}
-	cc.connInFlightReserved -= n
-	cc.connInFlight += n
-	if cc.connInFlightBarrierBytes == 0 &&
-		cc.connInFlight >= (cc.connInFlightCap+1)/2 {
-		cc.connInFlightBarrierPending = true
-	}
-	cc.cond.Broadcast()
-}
-
-func (cc *ClientConn) releaseBodyWriteReservation(n int64) {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	if cc.connInFlightCap > 0 {
-		cc.connInFlightReserved -= n
-		cc.cond.Broadcast()
-	}
-}
-
-// attachConnInFlightBarrierLocked attaches a pending logical barrier to p.
-// It reports whether the PING should arm a barrier timeout after it is flushed.
-// Requires cc.wmu.
-func (cc *ClientConn) attachConnInFlightBarrierLocked(p [8]byte) bool {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	if !cc.connInFlightBarrierPending || cc.connInFlightBarrierBytes != 0 {
-		return false
-	}
-	cc.connInFlightBarrierPending = false
-	cc.connInFlightBarrierPing = p
-	cc.connInFlightBarrierBytes = cc.connInFlight
-	return true
-}
-
-// armConnInFlightBarrier starts the acknowledgement timeout for a barrier PING
-// after the PING has been flushed.
-func (cc *ClientConn) armConnInFlightBarrier(p [8]byte) {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	if cc.connInFlightBarrierBytes == 0 || cc.connInFlightBarrierPing != p {
-		return
-	}
-	cc.connInFlightBarrierTimer = time.AfterFunc(cc.pingTimeout, func() {
-		cc.mu.Lock()
-		lost := cc.connInFlightBarrierBytes != 0 && cc.connInFlightBarrierPing == p
-		cc.mu.Unlock()
-		if lost {
-			cc.closeForLostPing()
+func (cc *ClientConn) refundConnInFlightBytes(n int64) {
+	for {
+		old := cc.connInFlightBytes.Load()
+		if old == 0 {
+			return
 		}
-	})
-}
-
-// writeConnInFlightBarrier emits a PING only if no qualifying outbound PING
-// attached the pending barrier while this call waited for cc.wmu.
-func (cc *ClientConn) writeConnInFlightBarrier() error {
-	var p [8]byte
-	if _, err := rand.Read(p[:]); err != nil {
-		return fmt.Errorf("rand.Read for connection in-flight barrier: %w", err)
+		next := old - n
+		if next < 0 {
+			next = 0
+		}
+		if cc.connInFlightBytes.CompareAndSwap(old, next) {
+			return
+		}
 	}
-	cc.wmu.Lock()
-	defer cc.wmu.Unlock()
-	if !cc.attachConnInFlightBarrierLocked(p) {
-		return nil
-	}
-	if err := cc.fr.WritePing(false, p); err != nil {
-		return fmt.Errorf("WritePing for connection in-flight barrier: %w", err)
-	}
-	if err := cc.bw.Flush(); err != nil {
-		return fmt.Errorf("flush connection in-flight barrier: %w", err)
-	}
-	cc.armConnInFlightBarrier(p)
-	return nil
 }
 
 // requires cc.wmu be held.
@@ -3113,6 +3005,9 @@ func (rl *clientConnReadLoop) processWindowUpdate(f *WindowUpdateFrame) error {
 
 		return ConnectionError(ErrCodeFlowControl)
 	}
+	if cs == nil {
+		cc.refundConnInFlightBytes(int64(f.Increment))
+	}
 	cc.cond.Broadcast()
 	return nil
 }
@@ -3160,7 +3055,6 @@ func (cc *ClientConn) Ping(ctx context.Context) error {
 	go func() {
 		cc.wmu.Lock()
 		defer cc.wmu.Unlock()
-		barrier := cc.attachConnInFlightBarrierLocked(p)
 		if pingError = cc.fr.WritePing(false, p); pingError != nil {
 			close(errc)
 			return
@@ -3168,9 +3062,6 @@ func (cc *ClientConn) Ping(ctx context.Context) error {
 		if pingError = cc.bw.Flush(); pingError != nil {
 			close(errc)
 			return
-		}
-		if barrier {
-			cc.armConnInFlightBarrier(p)
 		}
 	}()
 	select {
@@ -3196,19 +3087,6 @@ func (rl *clientConnReadLoop) processPing(f *PingFrame) error {
 		if c, ok := cc.pings[f.Data]; ok {
 			close(c)
 			delete(cc.pings, f.Data)
-		}
-		if cc.connInFlightBarrierBytes != 0 && cc.connInFlightBarrierPing == f.Data {
-			cc.connInFlight -= cc.connInFlightBarrierBytes
-			cc.connInFlightBarrierBytes = 0
-			cc.connInFlightBarrierPing = [8]byte{}
-			if cc.connInFlightBarrierTimer != nil {
-				cc.connInFlightBarrierTimer.Stop()
-				cc.connInFlightBarrierTimer = nil
-			}
-			if cc.connInFlight >= (cc.connInFlightCap+1)/2 {
-				cc.connInFlightBarrierPending = true
-			}
-			cc.cond.Broadcast()
 		}
 		if cc.pendingResets > 0 {
 			// See clientStream.cleanupWriteRequest.
@@ -3247,17 +3125,12 @@ func (cc *ClientConn) writeStreamReset(streamID uint32, code ErrCode, ping bool,
 	// data, and the error codes are all pretty vague ("cancel").
 	cc.wmu.Lock()
 	cc.fr.WriteRSTStream(streamID, code)
-	var barrier bool
-	var payload [8]byte
 	if ping {
+		var payload [8]byte
 		rand.Read(payload[:])
-		barrier = cc.attachConnInFlightBarrierLocked(payload)
 		cc.fr.WritePing(false, payload)
 	}
 	cc.bw.Flush()
-	if barrier {
-		cc.armConnInFlightBarrier(payload)
-	}
 	cc.wmu.Unlock()
 }
 

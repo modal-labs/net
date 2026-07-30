@@ -26,6 +26,13 @@ type ClientConnPool interface {
 	MarkDead(*ClientConn)
 }
 
+// clientConnPoolLister is the interface implemented by ClientConnPool
+// implementations which can enumerate their connections.
+type clientConnPoolLister interface {
+	ClientConnPool
+	forEachConn(f func(*ClientConn) bool)
+}
+
 // clientConnPoolIdleCloser is the interface implemented by ClientConnPool
 // implementations which can close their idle connections.
 type clientConnPoolIdleCloser interface {
@@ -243,6 +250,23 @@ func (p *clientConnPool) MarkDead(cc *ClientConn) {
 		}
 	}
 	delete(p.keys, cc)
+}
+
+// forEachConn calls f for each connection in the pool, stopping early if f
+// returns false. The connections are snapshotted first, so f may call methods
+// that take a ClientConn's own locks without risking a deadlock against p.mu.
+func (p *clientConnPool) forEachConn(f func(*ClientConn) bool) {
+	p.mu.Lock()
+	conns := make([]*ClientConn, 0, len(p.keys))
+	for cc := range p.keys {
+		conns = append(conns, cc)
+	}
+	p.mu.Unlock()
+	for _, cc := range conns {
+		if !f(cc) {
+			return
+		}
+	}
 }
 
 func (p *clientConnPool) closeIdleConnections() {
